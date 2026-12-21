@@ -25,7 +25,7 @@ CPU_SETS = {
     "navigation_bridge_node": "5",
     "scan_planner_node": "5",
     "closed_loop_controller": "5",
-    "pct_global_planner_node": "5",
+    "navigation_global_route": "5",
 }
 BACKEND = "VIO_BACKEND_CPU"
 THREADS = "SPACEMIT_EP_INTRA_THREAD_NUM"
@@ -124,7 +124,7 @@ def test_go2_navigation_affinity(expand_graph, profile, enabled):
                              enable_screen="true")
     expected_nodes = set(CPU_SETS)
     if profile == "local":
-        expected_nodes -= {"relocalization_node", "pct_global_planner_node"}
+        expected_nodes -= {"relocalization_node", "navigation_global_route"}
     assert processes.keys() == expected_nodes
     for name, process in processes.items():
         expected = ["trace"] if name == "camera_mpp_publisher" else []
@@ -157,7 +157,7 @@ def test_site_planning_config_and_headless_preview(expand_graph, tmp_path):
         publish_las2_preview="true", las2_preview_visualization="disparity",
         las2_preview_disparity_max="64.0", cmd_vel_topic="/cmd_vel",
     )
-    planner = processes["pct_global_planner_node"]
+    planner = processes["navigation_global_route"]
     command = planner.final_cmd
     assert command[command.index("--params-file") + 1] == str(config)
     assert str(tmp_path / "scan_planner/config/pct.yaml") not in command

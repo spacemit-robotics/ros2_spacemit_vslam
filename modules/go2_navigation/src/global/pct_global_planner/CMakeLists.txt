@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # 2026-12-19: Document the SDK cross-build support for the native Python module.
 # 2026-12-21: SpacemiT added the pybind11 license for the installed native extension.
+# 2026-12-21: SpacemiT added the saved-map navigation coordinator.
 cmake_minimum_required(VERSION 3.16)
 project(pct_global_planner)
 
@@ -38,6 +39,29 @@ target_compile_features(_native PRIVATE cxx_std_17)
 target_include_directories(_native PRIVATE vendor/pct)
 target_link_libraries(_native PRIVATE Eigen3::Eigen)
 install(TARGETS _native LIBRARY DESTINATION ${PYTHON_INSTALL_DIR}/${PROJECT_NAME})
+
+# The UAV coordinator uses the existing TomogramPlanner and the same target Python ABI.
+find_package(rclcpp REQUIRED)
+find_package(geometry_msgs REQUIRED)
+find_package(nav_msgs REQUIRED)
+find_package(std_msgs REQUIRED)
+add_executable(navigation_global_route src/navigation_global_route.cpp)
+target_compile_features(navigation_global_route PRIVATE cxx_std_17)
+ament_target_dependencies(navigation_global_route PUBLIC rclcpp geometry_msgs nav_msgs std_msgs)
+target_link_libraries(navigation_global_route PRIVATE Eigen3::Eigen)
+if(CMAKE_CROSSCOMPILING)
+    get_filename_component(python_abi "${PCT_PYTHON_INCLUDE_DIR}" NAME)
+    find_library(PCT_PYTHON_LIBRARY NAMES "${python_abi}")
+    if(NOT PCT_PYTHON_LIBRARY)
+        message(FATAL_ERROR "Install the target Python development library for ${python_abi}")
+    endif()
+    target_include_directories(navigation_global_route SYSTEM PRIVATE "${PCT_PYTHON_INCLUDE_DIR}")
+    target_compile_options(navigation_global_route PRIVATE "-idirafter${PCT_PYBIND11_INCLUDE_DIR}")
+    target_link_libraries(navigation_global_route PRIVATE "${PCT_PYTHON_LIBRARY}")
+else()
+    target_link_libraries(navigation_global_route PRIVATE pybind11::embed)
+endif()
+install(TARGETS navigation_global_route DESTINATION lib/${PROJECT_NAME})
 install(PROGRAMS src/pct_global_planner_node.py DESTINATION lib/${PROJECT_NAME}
   RENAME pct_global_planner_node)
 install(PROGRAMS src/pct_generate_tomogram.py DESTINATION lib/${PROJECT_NAME}

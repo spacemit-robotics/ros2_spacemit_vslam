@@ -57,7 +57,7 @@ MPP 使用 manifest 指定的版本。当前 SDK 安装 `libspacemit_mpp.so.1`�
 ```bash
 sudo apt install --no-install-recommends build-essential cmake pkg-config wget ca-certificates jq \
     python3-build python3-dev python3-numpy python3-scipy python3-decorator python3-yaml \
-    pybind11-dev libboost-dev libeigen3-dev libyaml-cpp-dev libopencv-dev \
+    pybind11-dev libboost-dev libeigen3-dev nlohmann-json3-dev libyaml-cpp-dev libopencv-dev \
     ocl-icd-opencl-dev libavformat-dev libavcodec-dev libavutil-dev \
     libegl-dev libgles-dev libgbm-dev libdrm-dev libx11-dev \
     ros-humble-ros-base ros-dev-tools ros-humble-visualization-msgs \

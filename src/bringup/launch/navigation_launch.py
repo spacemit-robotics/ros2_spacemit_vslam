@@ -198,16 +198,16 @@ def _setup(context):
             "map_from_visual_map_file": (
                 require_path("map_from_visual_map_file") if transform_file else ""),
         })
-        path_topic = "/navigation/global_path"
+        path_topic = "/navigation/initial_path"
         scan_args.update({
             "global_planner": "external",
-            "allow_local_fallback": "true",
+            "allow_local_fallback": "false",
             "reference_frame": map_frame,
             "reference_alignment_topic": "/navigation/map_to_odom",
             # The controller moves only while the bridge reports LOCALIZED.
             "controller_localization_status_topic": "/navigation/localization_state",
             "initial_path_topic": path_topic,
-            "global_path_is_body_height": "false",  # PCT publishes ground points.
+            "global_path_is_body_height": "true",
             "reject_negative_goal_z": "false",
         })
         # CosPlace and ALIKED each use one EP worker, both pinned to CPU 10.
@@ -221,17 +221,17 @@ def _setup(context):
                  additional_env=relocalization_env,
                  on_exit=[Shutdown(reason="Saved-map relocalization stopped")],
                  output="screen", parameters=[relocalization]),
-            Node(package="pct_global_planner", executable="pct_global_planner_node",
+            Node(package="pct_global_planner", executable="navigation_global_route",
                  prefix=navigation_prefix,
-                 name="pct_global_planner", output="screen", parameters=[
+                 name="navigation_global_route", output="screen", parameters=[
                      pct_config,
                      {
                          "tomogram_file": require_path("tomogram_file"),
-                         "frame_id": map_frame,
-                         "body_pose_topic": "/navigation/map_odom",
+                         "map_frame": map_frame,
+                         "body_pose_topic": "/planning/body_odom",
                          "body_height": body_height,
-                         "goal_topic": map_goal,
-                         "path_topic": path_topic,
+                         "input_goal_topic": map_goal,
+                         "output_path_topic": path_topic,
                      },
                  ]),
         ])
@@ -304,8 +304,7 @@ def generate_launch_description():
             DeclareLaunchArgument(
                 "local_goal_topic",
                 default_value="",
-                description="Local odom goals, default /move_base_simple/goal "
-                "or /navigation/local_goal in saved_map",
+                description="Local goals for profile=local, default /move_base_simple/goal",
             ),
             DeclareLaunchArgument(
                 "cmd_vel_topic",

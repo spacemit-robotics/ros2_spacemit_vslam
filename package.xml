@@ -27,6 +27,7 @@
   <!-- The custom SDK entry must expose its internal packages' build requirements. -->
   <system_depend realm="target">libboost-dev</system_depend>
   <system_depend realm="target">libeigen3-dev</system_depend>
+  <system_depend realm="target">nlohmann-json3-dev</system_depend>
   <system_depend realm="target">pybind11-dev</system_depend>
   <system_depend realm="target">python3-dev</system_depend>
   <system_depend realm="target">python3-numpy</system_depend>

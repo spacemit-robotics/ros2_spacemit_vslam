@@ -53,7 +53,7 @@ ros2 launch bringup navigation_launch.py \
 
 等待 `VIO` 和 `LOCALIZED`，核对 [第 5 节的检查项](#5-启动已有地图导航)。
 本例通过 `/cmd_vel` 直连底盘。确认急停、指令超时和姿态正确后再接通执行端。
-已有地图模式从 `/move_base_simple/goal` 接收 `map` 坐标系目标。
+已有地图模式从 `/move_base_simple/goal` 接收 `map` 或 `odom` 坐标系目标。
 若需要地图、视频或 WebRTC，在其他终端运行[导航预览](../rtsp_preview/README.md#叠加导航地图和双目深度)。
 停止时先停稳底盘并断开控制，再在导航终端按 `Ctrl+C`。
 
@@ -227,7 +227,9 @@ ros2 run pct_global_planner pct_generate_tomogram \
 将整份视觉地图复制到 `$site/visual/`，地图文件应直接位于该目录。
 将同场地的规划图放到 `$site/planning/nav_map.npz`。如果建图时配有专用的
 PCT 参数文件，请一起放到 `$site/planning/pct.yaml`。该文件应使用 ROS 2 参数格式，
-节点名为 `pct_global_planner`，参数位于 `ros__parameters` 下。
+支持 SDK 的 `pct_global_planner` 和 UAV 的 `navigation_global_route` 两种节点名，
+参数位于 `ros__parameters` 下。旧图可用 `tomogram_frame: map_ros_gravity` 校验文件
+中的坐标系名。只有坐标数值和运行时的 `map` 一致时才能这样使用，改名不会变换地图。
 启动时用 `pct_config_file` 指定文件，未指定时使用 SDK 中的 `scan_planner/config/pct.yaml`。
 层间连通方式、通行代价和障碍膨胀都会影响寻路。只复制层析图可能导致原有路线无法规划。
 
@@ -313,10 +315,20 @@ K3 Go2 实时模式可追加 `go2_cpu_affinity:=true`。图像尺寸须与建图
 
 实机使用前，先核对机身外参、地图位姿、急停及指令超时保护，再接通底盘执行端。
 接通后发送目标即可能触发运动。使用 RViz 的 **2D Goal Pose** 或发布
-`geometry_msgs/msg/PoseStamped` 到 `/move_base_simple/goal`。已有地图模式的目标在
-`map` 坐标系，Z 为目标地面高度。多层地图需明确选择正确楼层。
+`geometry_msgs/msg/PoseStamped` 到 `/move_base_simple/goal`。已有地图模式统一在
+`map` 中规划，`odom` 目标按收到时的 `/navigation/map_to_odom` 转换。
+接受新目标后先清空旧路线。零时间戳可用，默认拒绝超过 5 秒或超前 0.25 秒的目标。
+使用 `surface_adjacency: true` 和 `goal_use_map_height: true` 时，PCT 按目标 XY
+选择可达地面。需指定楼层时关闭自动选高，并按场地配置给出目标 Z。
 
-1. 查看 `/pct/status` 和 `/navigation/global_path`，确认 PCT 找到从当前位置到目标的全局路线。
+1. `/pct/status` 的 `success` 表示规划成功。SCAN 接收 `/navigation/initial_path`，
+   `/navigation/global_path` 用于显示，两者均为机身高度。地面路线见 `/pct/path`。
+   通过 `/navigation/global_route_status` 的 JSON 字段 `request_id` 和 `state` 跟踪任务。
+   `planning` 表示规划中，`global` 表示路线已下发，`completed` 表示实测到达。
+   `idle` 表示等待目标，`failed` 表示规划失败。
+   Agent 取消导航时会发送当前 `odom` 位姿作为新目标。确认 `request_id` 递增且
+   `/navigation/initial_path` 已清空即可，无需等待 `cancelled`。起终点落在同一栅格时，
+   新目标会报告 `failed`，旧路线仍已清除。
 2. 查看 `/planning/bspline` 和 `/cmd_vel`，确认 SCAN 局部轨迹及速度方向。
    导航桥与 SCAN 默认通过共享内存交换点云和机身位姿，无需等待 ROS 点云话题。
 3. 定位丢失、位置跳变或出现 `UNLOCALIZED`、`STALE` 时停止运动，核对速度归零。
@@ -328,14 +340,17 @@ K3 Go2 实时模式可追加 `go2_cpu_affinity:=true`。图像尺寸须与建图
 以下命令读取规划器保留的最新状态，不会发送新目标。
 
 ```bash
-ros2 topic echo /pct/status std_msgs/msg/String --qos-durability transient_local --once
+ros2 topic echo /pct/status std_msgs/msg/String --once \
+    --qos-durability transient_local --qos-reliability reliable --qos-depth 1
+ros2 topic echo /navigation/global_route_status std_msgs/msg/String --once \
+    --qos-durability transient_local --qos-reliability reliable --qos-depth 1
 ```
 
-- `request_id` 在每次收到目标后递增。若未变化，核对目标话题、发布者、订阅者和 ROS 域。
+- 接受目标后 `request_id` 递增。若未变化，核对时间戳、目标坐标系和地图变换。
 - `PCT native multilayer A* found no route` 表示已收到目标，但起终点间没有可用路线。
   先核对场地的层析图和 PCT 参数，再检查路线连通性。
 - `Endpoint exceeds horizontal/height snapping limits` 表示起点或终点附近找不到满足
-  距离和高度限制的地面。规划器用 `/navigation/map_odom` 的机身 Z 减去 `body_height`
+  距离和高度限制的地面。规划器把 `/planning/body_odom` 转到 `map`，再减去 `body_height`
   估计起点地面高度。先核对站姿、安装外参、地面与目标所在楼层，再判断地图是否匹配。
 
 ## 6. 只运行局部导航
