@@ -100,7 +100,7 @@
     "max_exported_pairs": 6,
     "decoder_buffer_count": 16,
     "decoder_input_pool": {
-      "enabled": true,
+      "enabled": false,
       "slot_bytes": 6291456,
       "slot_count": 4
     }
