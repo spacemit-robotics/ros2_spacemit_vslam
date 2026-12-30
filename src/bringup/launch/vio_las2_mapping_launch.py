@@ -13,7 +13,7 @@ from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
 
 
-def configure_execution(context):
+def configure_execution(context, *, offline_mapping=False):
     """Validate sources, resolve LAS2 crops and configure application CPU placement."""
     file_packet_reader = LaunchConfiguration("file_packet_reader").perform(context)
     if file_packet_reader not in ("mpp", "libavformat"):
@@ -24,7 +24,7 @@ def configure_execution(context):
     inherited_prefix = LaunchConfiguration("launch-prefix", default="").perform(context)
     prefix_filter = LaunchConfiguration("launch-prefix-filter", default="").perform(context)
     actions = []
-    if IfCondition(LaunchConfiguration("enable_las2")).evaluate(context):
+    if not offline_mapping and IfCondition(LaunchConfiguration("enable_las2")).evaluate(context):
         layout = runpy.run_path(str(Path(__file__).parents[1] / "scripts/stereo_layout.py"))
         enable_camera = IfCondition(LaunchConfiguration("enable_camera")).evaluate(context)
         actions.extend(layout["configure_las2_layout"](context, enable_camera=enable_camera))
@@ -37,15 +37,30 @@ def configure_execution(context):
         LaunchConfiguration(name).perform(context).strip()
         for name in ("slam_map_save_directory", "slam_map_load_directory")
     )
-    if native_map_io:
+    if native_map_io and not offline_mapping:
         navigation = runpy.run_path(str(Path(__file__).with_name("navigation_launch.py")))
         models = navigation["localization_models"](
-            lambda name: LaunchConfiguration(name, default="").perform(context))
-        actions.extend([
-            SetLaunchConfiguration("_slam_cosplace_config_file", models["cosplace_config_file"]),
-            SetLaunchConfiguration("_slam_cosplace_model_file", models["cosplace_model_file"]),
-            SetLaunchConfiguration("_slam_aliked_manifest_file", models["aliked_manifest_file"]),
-        ])
+            lambda name: LaunchConfiguration(name, default="").perform(context), allow_native=True)
+        if models:
+            actions.extend([
+                SetLaunchConfiguration(
+                    "_slam_cosplace_config_file", models["cosplace_config_file"]),
+                SetLaunchConfiguration(
+                    "_slam_cosplace_model_file", models["cosplace_model_file"]),
+                SetLaunchConfiguration(
+                    "_slam_aliked_manifest_file", models["aliked_manifest_file"]),
+            ])
+        else:
+            # A live SDK snapshot can use its own deployment model directory or native ORB.
+            # Tracking, offline PGO and site navigation must keep their isolated environments.
+            for name, key in (
+                ("cosplace_config_file", "SPACEMIT_COSPLACE_CONFIG"),
+                ("cosplace_model_file", "SPACEMIT_COSPLACE_MODEL"),
+                ("aliked_manifest_file", "SPACEMIT_LEARNED_MANIFEST"),
+                ("model_dir", "SPACEMIT_VSLAM_MODEL_DIR"),
+            ):
+                actions.append(SetLaunchConfiguration(
+                    f"_slam_{name}", context.environment.get(key, "")))
     actions.extend([
         SetLaunchConfiguration(
             "_localization_sigterm_timeout",
@@ -58,7 +73,6 @@ def configure_execution(context):
         ),
     ])
     return actions
-
 
 def reconstruction_arguments():
     """Declare launch arguments for both startup and session preflight."""
@@ -471,23 +485,26 @@ def reconstruction_node_options(*, offline_mapping=False):
             executable="vio_node",
             name="vio",
             output="screen",
-            respawn=LaunchConfiguration("vio_respawn"),
+            respawn=False if offline_mapping else LaunchConfiguration("vio_respawn"),
             respawn_delay=2.0,
             sigterm_timeout=LaunchConfiguration("_localization_sigterm_timeout"),
             sigkill_timeout=LaunchConfiguration("_localization_sigkill_timeout"),
             prefix=LaunchConfiguration("_vio_node_prefix"),
-            # Both profiles use the SDK's platform-specific LK implementation.
+            # Live VIO and navigation inherit the SDK defaults. Only replay raises the budget.
             additional_env={
                 "LD_PRELOAD": "",
-                "SPACEMIT_VSLAM_DETECTOR": "gftt" if offline_mapping else "fast",
-                "SPACEMIT_VSLAM_MAX_FEATURES": "512" if offline_mapping else "384",
+                **(
+                    {"SPACEMIT_VSLAM_DETECTOR": "gftt", "SPACEMIT_VSLAM_MAX_FEATURES": "512"}
+                    if offline_mapping else {}
+                ),
                 "SPACEMIT_COSPLACE_CONFIG": LaunchConfiguration(
                     "_slam_cosplace_config_file", default=""),
                 "SPACEMIT_COSPLACE_MODEL": LaunchConfiguration(
                     "_slam_cosplace_model_file", default=""),
                 "SPACEMIT_LEARNED_MANIFEST": LaunchConfiguration(
                     "_slam_aliked_manifest_file", default=""),
-                "SPACEMIT_VSLAM_MODEL_DIR": "/dev/null",
+                "SPACEMIT_VSLAM_MODEL_DIR": LaunchConfiguration(
+                    "_slam_model_dir", default="/dev/null"),
             },
             parameters=[
                 {

@@ -30,7 +30,7 @@ spacemit_find_mpp()
 find_package(spacemit_camera CONFIG REQUIRED)
 # A cached package directory from another SDK bypasses NO_DEFAULT_PATH.
 unset(spacemit_vslam_DIR CACHE)
-find_package(spacemit_vslam CONFIG REQUIRED COMPONENTS functional status map_io
+find_package(spacemit_vslam CONFIG REQUIRED COMPONENTS functional status map_io trajectory_export
     PATHS "${SPACEMIT_SDK_PREFIX}" NO_DEFAULT_PATH)
 spacemit_check_sdk_headers("${spacemit_vslam_INCLUDE_DIR}" spacemit_vslam.h)
 
@@ -75,7 +75,6 @@ if(spacemit_vslam_cosplace_FOUND AND TARGET spacemit_vslam::place)
   target_compile_definitions(relocalization_node PRIVATE SPACEMIT_VSLAM_HAS_COSPLACE=1)
 else()
   target_compile_definitions(relocalization_node PRIVATE SPACEMIT_VSLAM_HAS_COSPLACE=0)
-  target_compile_definitions(vio_component PRIVATE SPACEMIT_VSLAM_NO_COSPLACE=1)
 endif()
 target_link_libraries(relocalization_node
   ${vio_sdk}

@@ -1,5 +1,7 @@
 """Reconstruct a saved navigation site from one K3 stereo MJPEG recording."""
 
+import json
+import math
 import os
 from pathlib import Path
 import runpy
@@ -18,6 +20,22 @@ from launch_ros.actions import Node
 from launch_ros.substitutions import ExecutableInPackage
 
 
+def _check_depth_models(manifest_file, depth_model):
+    """Reject legacy manifests that feed the DMA model to the tensor matcher."""
+    manifest = Path(manifest_file)
+    config = json.loads(manifest.read_text(encoding="utf-8"))
+    tensor_path = config.get("las2") if isinstance(config, dict) else None
+    if not isinstance(tensor_path, str) or not tensor_path:
+        raise ValueError(f"Missing las2 entry in {manifest}")
+    tensor_model = manifest.parent / tensor_path
+    if not tensor_model.is_file():
+        raise ValueError(f"Missing tensor LAS2 model: {tensor_model}")
+    if depth_model.samefile(tensor_model):
+        raise ValueError(
+            "The ALIKED tensor matcher and ROS depth node need different LAS2 models. "
+            "Back up the manifest and rerun configure_navigation_models.py with --replace."
+        )
+
 def _on_exit(node, callback):
     """Advance only on clean completion. Never start the next pass during shutdown."""
     def handle(event, context):
@@ -28,7 +46,6 @@ def _on_exit(node, callback):
         return callback()
 
     return RegisterEventHandler(OnProcessExit(target_action=node, on_exit=handle))
-
 
 def _replay(producer, consumers, next_phase, outputs_ready=None):
     """Drain the replay and advance once its output files are complete."""
@@ -69,7 +86,6 @@ def _replay(producer, consumers, next_phase, outputs_ready=None):
         *consumers, producer,
     ]
 
-
 def _setup(context, contract):
     """Reuse the live camera, VIO, LAS2 and mapping configurations for both passes."""
     def value(name):
@@ -80,22 +96,18 @@ def _setup(context, contract):
     stop_after_trajectory = value("stop_after_trajectory") == "true"
     if stop_after_trajectory and value("trajectory_site"):
         raise ValueError("Use stop_after_trajectory only when computing a new trajectory")
-    # Loop verification needs the same learned models even when stopping before map export.
-    navigation = runpy.run_path(str(Path(__file__).with_name("navigation_launch.py")))
-    models = navigation["localization_models"](value)
-    if not stop_after_trajectory:
-        model = Path(value("model_path")).expanduser().resolve(strict=True)
-        if not model.is_file():
-            raise ValueError(f"Missing LAS2 model: {model}")
-        builder = ExecutableInPackage(package="vio", executable="build_localization_map")
-        builder_path = builder.perform(context)
+    model = Path(value("model_path")).expanduser().resolve()
     window = int(value("max_inflight"))
-    if not int(value("las2_instance_count")) <= window <= 16:
+    if not 1 <= int(value("las2_instance_count")) <= window <= 16:
         raise ValueError("max_inflight must cover the LAS2 workers and be at most 16")
-    site = site_type(value("input_file"), value("site_directory"), value("camera_config_file"),
-                     value("calibration_file"), value("imu_calibration_file"),
-                     int(value("camera_fps")), value("trajectory_site"))
     timeout = float(value("timeout_sec"))
+    if not math.isfinite(timeout) or not 0 < timeout <= 86400:
+        raise ValueError("timeout_sec must be in (0, 86400]")
+    site = site_type(
+        value("input_file"), value("site_directory"), value("camera_config_file"),
+        value("calibration_file"), value("imu_calibration_file"),
+        int(value("camera_fps")), value("trajectory_site")
+    )
     layout = runpy.run_path(str(script.with_name("stereo_layout.py")))
     if not site.previous:
         layout["apply_left_eye_side"](site.camera, value("left_eye_side"))
@@ -107,21 +119,28 @@ def _setup(context, contract):
     sensor_topics = [(topic, "/offline/" + topic.lstrip("/")) for topic in inputs]
 
     def consumer(executable, **parameters):
+        """Return an offline ROS node with the replay topics and per-stage overrides."""
         nodes = contract["reconstruction_node_options"](offline_mapping=True)
         options = next(item for item in nodes if item["executable"] == executable)
         options.pop("condition")
         if executable == "vio_node":
+            # Keep the SDK's automatic model discovery in this run's fresh output
+            # directory. Even a board configured for live relocalization needs no
+            # neural inference while collecting the native geometric trajectory.
             options["additional_env"].update({
-                "SPACEMIT_COSPLACE_CONFIG": models["cosplace_config_file"],
-                "SPACEMIT_COSPLACE_MODEL": models["cosplace_model_file"],
+                "SPACEMIT_VSLAM_MODEL_DIR": str(site.visual / "pose_graph"),
+                "SPACEMIT_COSPLACE_CONFIG": "",
+                "SPACEMIT_COSPLACE_MODEL": "",
+                "SPACEMIT_LEARNED_MANIFEST": "",
             })
         options["remappings"] = sensor_topics
         options["parameters"][0].update(parameters)
-        options["sigterm_timeout"] = "330"
+        options["sigterm_timeout"] = str(max(330.0, timeout)) if executable == "vio_node" else "330"
         options["sigkill_timeout"] = "10"
         return Node(**options)
 
     def replay(directory, **parameters):
+        """Build a replay publisher for the manifest in this stage's directory."""
         return Node(
             package="camera_io", executable="session_replay_publisher", output="screen",
             remappings=sensor_topics, additional_env={"LD_PRELOAD": value("camera_ld_preload")},
@@ -136,6 +155,7 @@ def _setup(context, contract):
         )
 
     def slam():
+        """Launch stereo and IMU replay to obtain the optimized keyframe trajectory."""
         site.prepare_slam()
         image = topics["left"]["output"]
         vio = consumer(
@@ -149,11 +169,9 @@ def _setup(context, contract):
             slam_trajectory_topic="/offline/slam/trajectory",
             slam_status_topic="/offline/slam/status", slam_ready_topic="/offline/slam/ready",
             image_width=image["width"], image_height=image["height"], use_imu=True,
-            asynchronous_processing=False, enable_stationary_initialization=True,
             slam_enabled=True, slam_sync_mode=True, slam_trajectory_only=True,
-            slam_aliked_manifest=models["aliked_manifest_file"],
             slam_map_frame="visual_map", slam_map_save_directory=str(site.visual),
-            slam_save_timeout_sec=300.0, replay_timeout_sec=timeout,
+            replay_timeout_sec=timeout,
             replay_manifest=str(site.source / "targets.csv"), replay_pause_topic="/replay/paused",
             frame_record_file=str(site.source / "vio_frames.csv"),
             slam_frame_record_file=str(site.source / "slam_live.csv"),
@@ -164,17 +182,29 @@ def _setup(context, contract):
                 *_replay(replay(site.source), [vio], localization)]
 
     def localization():
+        """Save the trajectory checkpoint before optionally building the localization map."""
         if site.previous:
             site.reuse_trajectory()
         else:
             site.prepare_fusion()
-            if stop_after_trajectory:
-                site.save_trajectory()
-                return [LogInfo(msg=f"Trajectory ready: {site.root} {site.stats}")]
+        # Publish the checkpoint before validating any downstream resources. A failed
+        # model load or depth pass can be resumed without running the estimator again.
+        site.save_trajectory()
+        if stop_after_trajectory:
+            return [LogInfo(msg=f"Trajectory ready: {site.root} {site.stats}")]
+        if not model.is_file():
+            raise ValueError(f"Missing LAS2 model: {model}")
+        navigation = runpy.run_path(str(Path(__file__).with_name("navigation_launch.py")))
+        models = navigation["localization_models"](value)
+        _check_depth_models(models["aliked_manifest_file"], model)
+        builder = ExecutableInPackage(package="vio", executable="build_localization_map")
+        builder_path = builder.perform(context)
         site.select_localization_poses()
         build = ExecuteProcess(
-            cmd=[builder_path, str(site.video), str(site.root), models["cosplace_config_file"],
-                 models["cosplace_model_file"], models["aliked_manifest_file"]],
+            cmd=[
+                builder_path, str(site.video), str(site.root), models["cosplace_config_file"],
+                models["cosplace_model_file"], models["aliked_manifest_file"]
+            ],
             additional_env={"SPACEMIT_EP_INTRA_THREAD_NUM": "1",
                             "SPACEMIT_EP_INTRA_THREAD_AFFINITY": "10"},
             output="screen",
@@ -182,8 +212,11 @@ def _setup(context, contract):
         return [_on_exit(build, fusion), build]
 
     def fusion():
+        """Replay depth against frozen poses once the localization map is complete."""
         if not (site.visual / "map.bin").is_file():
             raise ValueError("CosPlace + ALIKED map export did not complete")
+        # Only LAS2 needs fixed USB crops. On resume, use the recorded eye order.
+        crops = layout["las2_crop_parameters"](layout["resolve_layout"](site.camera))
         pose_topic = "/offline/final_pose"
         depth_topic = "/offline/las2/depth_desc"
         ack = "/offline_map/fusion_ack"
@@ -197,6 +230,7 @@ def _setup(context, contract):
             offline_window_size=window, offline_expected_frames=len(site.fusion),
             offline_ack_topic=ack, offline_complete_topic=complete,
             offline_summary_file=str(site.planning / "las2_summary.json"),
+            **crops,
         )
         mapping = consumer(
             "mapping_node", pose_topic=pose_topic, depth_topic=depth_topic, world_frame="map",
@@ -215,15 +249,18 @@ def _setup(context, contract):
                 *_replay(source, [mapping, las2], planning, site.fusion_outputs_ready)]
 
     def planning():
+        """Validate the surface export before generating the planner's tomogram."""
         site.check_fusion()
         # This is a standalone PCT program. Node would append ROS-only arguments.
         executable = ExecutableInPackage(
             package="pct_global_planner", executable="pct_generate_tomogram")
         planner = ExecuteProcess(
-            cmd=[executable, "--input", str(site.planning / "map.pcd"),
-                 "--output", str(site.planning / "nav_map.npz"),
-                 "--frame-id", "map",
-                 "--ground-height", str(site.slicing_base(value("ground_height")))],
+            cmd=[
+                executable, "--input", str(site.planning / "map.pcd"),
+                "--output", str(site.planning / "nav_map.npz"),
+                "--frame-id", "map",
+                "--ground-height", str(site.slicing_base(value("ground_height")))
+            ],
             output="screen",
         )
         return [_on_exit(planner, finish), planner]
@@ -236,7 +273,6 @@ def _setup(context, contract):
         return localization()
     index = replay(site.index, input_file=str(site.video), offline_source_manifest="")
     return [_on_exit(index, slam), index]
-
 
 def generate_launch_description():
     """Expose the original MP4, one destination and the existing reconstruction settings."""
@@ -265,10 +301,14 @@ def generate_launch_description():
         DeclareLaunchArgument("max_integration_distance_m", default_value="4.0"),
         DeclareLaunchArgument(
             "projective_tsdf_integrator_invalid_depth_decay_factor", default_value="-1.0"),
-        *[arg for arg in contract["reconstruction_arguments"]() if arg.name not in (
-            "model_path", "max_integration_distance_m", "las2_instance_count",
-            "las2_threads_per_instance", "las2_core_affinity",
-            "projective_tsdf_integrator_invalid_depth_decay_factor")],
-        OpaqueFunction(function=contract["configure_execution"]),
+        *[
+            arg for arg in contract["reconstruction_arguments"]()
+            if arg.name not in (
+                "model_path", "max_integration_distance_m", "las2_instance_count",
+                "las2_threads_per_instance", "las2_core_affinity",
+                "projective_tsdf_integrator_invalid_depth_decay_factor"
+            )
+        ],
+        OpaqueFunction(function=contract["configure_execution"], kwargs={"offline_mapping": True}),
         OpaqueFunction(function=_setup, args=[contract]),
     ])

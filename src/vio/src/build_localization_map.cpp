@@ -69,8 +69,7 @@ public:
     KeyframeReader(const fs::path& video, const fs::path& site)
         : video_(video.string(), cv::CAP_FFMPEG, {cv::CAP_PROP_FORMAT, -1})
     {
-        if (!video_.isOpened() || video_.get(cv::CAP_PROP_FORMAT) != -1 ||
-            video_.get(cv::CAP_PROP_FOURCC) != cv::VideoWriter::fourcc('M', 'J', 'P', 'G'))
+        if (!video_.isOpened() || video_.get(cv::CAP_PROP_FORMAT) != -1)
             throw std::runtime_error("Expected an MJPEG video with raw packet access");
         const auto streams = YAML::LoadFile((site / "camera.json").string())["streams"];
         for (std::size_t eye = 0; eye < crops_.size(); ++eye)
@@ -121,8 +120,16 @@ public:
         cv::Mat packet;
         if (!video_.retrieve(packet))
             throw std::runtime_error("Cannot read keyframe packet");
+        // K3 MP4 files may carry an mp4v sample tag despite containing JPEG packets.
+        // Match the replay reader's packet checks instead of depending on that tag.
+        if (packet.type() != CV_8UC1 || !packet.isContinuous() || packet.total() < 4 ||
+            packet.data[0] != 0xff || packet.data[1] != 0xd8 ||
+            packet.data[packet.total() - 2] != 0xff || packet.data[packet.total() - 1] != 0xd9)
+            throw std::runtime_error("Expected a complete JPEG at the selected exposure");
         const auto gray =
             cv::imdecode(packet, cv::IMREAD_GRAYSCALE | cv::IMREAD_IGNORE_ORIENTATION);
+        if (gray.empty())
+            throw std::runtime_error("Cannot decode selected MJPEG frame");
         std::vector<sl::InputImage> images;
         for (std::uint32_t eye = 0; eye < crops_.size(); ++eye)
         {

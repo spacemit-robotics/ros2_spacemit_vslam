@@ -96,7 +96,7 @@ runtime="$HOME/.local/share/spacemit/aliked_runtime_k3"
     python3 tools/configure_navigation_models.py --aliked-lib-dir "$runtime/lib"
 ```
 
-配置工具检查三个 ONNX 文件的 SHA-256，执行已安装的 `vio_aliked_las2`，
+配置工具检查四个 ONNX 文件的 SHA-256，执行已安装的 `vio_aliked_las2`，
 等待模型加载成功。检查期间不打开相机、不启动 ROS 节点、不发送目标。
 成功后在 `~/.cache/models/vision/` 下生成以下文件。
 
@@ -109,7 +109,9 @@ runtime="$HOME/.local/share/spacemit/aliked_runtime_k3"
 如配置文件与待生成内容不同，工具默认停止。切换 SDK 或运行库目录后，
 先备份原有配置，再为同一条配置命令追加 `--replace`。确认出现 `ALIKED initialized`。
 此检查验证 ALIKED 的初始化。实际重定位还需验证相机标定、地图和实时特征。
-重定位查询只提取图像特征。实时深度由 LAS2 节点计算，沿用建图时的 LAS2 模型。
+检查 `aliked/aliked_manifest.json` 中的 `las2` 指向 `../las2_tensor/LAS2_M_288x384.fp16.onnx`。
+它只用于建库，重定位查询只提取图像特征。实时深度由 LAS2 节点计算，加载模型根目录下的
+ExternalStereo 权重。旧清单若指向根目录，备份后用 `--replace` 重新生成。
 
 导航时，`vio_node` 只负责跟踪，启动脚本会隔离独立 SDK 的模型环境变量。
 重定位节点按以下参数加载模型。直接用 `ros2 run` 启动节点时，请检查终端中已有的

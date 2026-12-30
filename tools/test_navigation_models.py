@@ -14,7 +14,10 @@ def installation(tmp_path):
     """Create the files a K3 helper needs, using a protocol stub instead of inference."""
     prefix = tmp_path / "sdk"
     models = tmp_path / "models"
-    for folder in (prefix / "bin", prefix / "lib", models / "cosplace", models / "aliked"):
+    for folder in (
+        prefix / "bin", prefix / "lib", models / "cosplace", models / "aliked",
+        models / "las2_tensor"
+    ):
         folder.mkdir(parents=True)
     helper = prefix / "bin/vio_aliked_las2"
     helper.write_text(
@@ -34,6 +37,7 @@ def test_model_configuration(installation):
     setup.configure(prefix, models)
     folder = models / "aliked"
     manifest = json.loads((folder / "aliked_manifest.json").read_text())
+    assert manifest["las2"] == "../las2_tensor/LAS2_M_288x384.fp16.onnx"
     for name in ("executable", "aliked", "las2"):
         assert (folder / manifest[name]).is_file()
     assert os.access(folder / manifest["executable"], os.X_OK)
@@ -67,8 +71,22 @@ def test_runtime_scoped_to_helper(installation, tmp_path):
         (runtime / name).touch()
     script = setup.helper_script(prefix, runtime)
     assert f"LD_PRELOAD={runtime}/libonnxruntime.so.1:{runtime}/libspacemit_ep.so.2" in script
-    assert f"LD_LIBRARY_PATH={runtime}:{prefix}/lib:" in script
+    assert f"LD_LIBRARY_PATH={runtime}:{prefix}/lib" in script
     subprocess.run(["bash", "-n"], input=script, text=True, check=True)
+
+def test_helper_uses_isolated_vslam_libraries(installation, monkeypatch):
+    """Include K3 OpenCV during the offline probe without changing the parent environment."""
+    prefix, models = installation
+    monkeypatch.setenv("SPACEMIT_VSLAM_LIBRARY_PATH", "/vendor/opencv:/vendor/blas")
+    monkeypatch.setenv("LD_LIBRARY_PATH", "/ros/lib")
+    (prefix / "bin/vio_aliked_las2").write_text(
+        "#!/bin/sh\n"
+        "# Verify the runtime search order before reporting a successful handshake.\n"
+        f'test "$LD_LIBRARY_PATH" = "{prefix}/lib:/vendor/opencv:/vendor/blas:/ros/lib" '
+        "&& printf VLF2\n"
+    )
+    setup.configure(prefix, models)
+    assert os.environ["LD_LIBRARY_PATH"] == "/ros/lib"
 
 def test_verify_only_has_no_download_side_effects(tmp_path):
     script = Path(__file__).with_name("download_navigation_models.sh")

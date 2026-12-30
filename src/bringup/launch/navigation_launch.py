@@ -36,7 +36,7 @@ def _require_package(name, *resources):
             raise RuntimeError(f"Missing navigation resource: {share / resource}")
     return share
 
-def localization_models(value):
+def localization_models(value, *, allow_native=False):
     """Resolve the same pair of retrieval and matching models for export and navigation."""
     root = Path(value("model_path")).expanduser().resolve().parent
     files = {
@@ -44,13 +44,16 @@ def localization_models(value):
         "cosplace_model_file": root / "cosplace/cosplace_resnet50_512.q.onnx",
         "aliked_manifest_file": root / "aliked/aliked_manifest.json",
     }
+    # An existing live SLAM deployment can still use the SDK's native descriptors.
+    if allow_native and not any(value(name) for name in files) and not all(
+            path.is_file() for path in files.values()):
+        return {}
     for name, default in files.items():
         path = Path(value(name) or default).expanduser()
         if not path.is_file():
             raise ValueError(f"{name} must be an existing file: {path}")
         files[name] = str(path.resolve())
     return files
-
 
 def _setup(context):
     """Validate all selected profile resources before launching either planner."""

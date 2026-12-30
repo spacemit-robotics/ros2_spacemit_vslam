@@ -491,12 +491,11 @@ struct MapOptions {
     // Retained keyframes double as relocalization views, so density sets recall. The
     // library caps this at its own limit.
     std::uint32_t retained_keyframes = 0;
-    // Optional root for diagnostics. Session creation and each reset create a
-    // separate run_* directory with events.jsonl, summary.json and keyframe trajectories.
+    // Snapshot sessions create a new run_* under this root on each reset. A trajectory-only
+    // session writes the native pose graph directly here and requires a fresh directory.
     std::string telemetry_directory;
-    // For trajectory export, an explicit learned_feature_manifest selects ALIKED
-    // loop verification with CosPlace retrieval before global pose graph optimization.
-    bool loop_verify_learned = true;
+    // Retained for source and binary compatibility. Loop verification is always geometric.
+    bool loop_verify_learned = false;
 };
 
 /// Sensor combinations. This backend accepts kStereo and kStereoInertial.
@@ -676,9 +675,20 @@ public:
     /// Return up to maximum_poses mapped poses. Zero applies only the configured trajectory limit.
     std::vector<TimedPose> GetTrajectory(std::uint32_t maximum_poses = 0) const;
 
-    /// Drain the mapping worker and return the final optimized rig poses.
+    /// Drain mapping and return optimized rig poses. With telemetry this includes the
+    /// native export refinement. An in-memory session returns the optimized snapshot.
     /// No further frames may be submitted until Reset(). Throws if mapping is disabled.
     std::vector<TimedPose> FinalizeTrajectory();
+
+    /**
+     * @brief Finish the native graph and optionally retrieve all admitted exposures.
+     * @param admitted_stamps_ns Optional output for timestamps before keyframe culling.
+     *        A non-null output requires mapping.telemetry_directory.
+     * @return Retained poses after export refinement, in the SDK rig frame.
+     * @throws std::runtime_error if the exported graph or its history is incomplete.
+     * Call on the tracking sequence after the last Process() call.
+     */
+    std::vector<TimedPose> FinalizeTrajectory(std::vector<std::int64_t>* admitted_stamps_ns);
 
     /**
      * @brief Build a CosPlace + ALIKED map from frozen map-from-rig poses without tracking.

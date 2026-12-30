@@ -6,8 +6,6 @@ from pathlib import Path
 import shutil
 
 import numpy as np
-from pct_global_planner.generate_tomogram import TomographyConfig, read_pcd
-from pct_global_planner.tomogram import TomogramPlanner
 from scipy.spatial.transform import Rotation, Slerp
 import yaml
 
@@ -31,19 +29,16 @@ def _read(path):
     """Read one JSON artifact, propagating missing files and malformed data."""
     return json.loads(path.read_text(encoding="utf-8"))
 
-
 def _write(path, value):
     """Publish a complete artifact without exposing a half-written navigation transform."""
     temporary = path.with_suffix(".json.tmp")
     temporary.write_text(json.dumps(value, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     temporary.replace(path)
 
-
 def _csv(path):
     """Read frame records without their coordinate-frame comment lines."""
     with path.open(encoding="utf-8", newline="") as stream:
         return list(csv.DictReader(line for line in stream if not line.startswith("#")))
-
 
 def _selection(directory, frames):
     """Join indexed packets and poses by source index and exact exposure time."""
@@ -54,16 +49,18 @@ def _selection(directory, frames):
             stream.write(f"{index},{stamp},valid\n")
     return path
 
-
 def _poses(rows):
     """Return translation and rotation arrays for a finite set of rigid transforms."""
-    values = np.array([[float(row[key]) for key in ("tx", "ty", "tz", "qx", "qy", "qz", "qw")]
-                       for row in rows])
+    if not rows:
+        raise ValueError("Empty trajectory")
+    values = np.array([
+        [float(row[key]) for key in ("tx", "ty", "tz", "qx", "qy", "qz", "qw")]
+        for row in rows
+    ])
     if not np.isfinite(values).all() or not np.allclose(
             np.linalg.norm(values[:, 3:], axis=1), 1.0, atol=1e-5):
         raise ValueError("Invalid VSLAM pose in the recorded trajectory")
     return values[:, :3], Rotation.from_quat(values[:, 3:])
-
 
 def _correct_trajectory(local, anchors):
     """Apply PGO corrections to measured poses, never interpolating across lost frames.
@@ -87,7 +84,6 @@ def _correct_trajectory(local, anchors):
     translation = np.column_stack([np.interp(relative, knots, axis) for axis in offset.T])
     return times, rotation.apply(local_t) + translation, rotation * local_r
 
-
 def _gravity_alignment(gravity):
     """Use the mapping node's projected X axis and upward Z convention."""
     length = np.linalg.norm(gravity)
@@ -99,7 +95,6 @@ def _gravity_alignment(gravity):
         x_axis = np.array([0., 1., 0.]) - up * up[1]
     x_axis /= np.linalg.norm(x_axis)
     return Rotation.from_matrix(np.stack([x_axis, np.cross(up, x_axis), up]))
-
 
 def _limit_localization_views(frames, anchors, indices):
     """Keep every VSLAM anchor and use spare views to cover the largest gaps."""
@@ -113,8 +108,10 @@ def _limit_localization_views(frames, anchors, indices):
         right = np.searchsorted(selected, candidates)
         before = selected[np.maximum(right - 1, 0)]
         after = selected[np.minimum(right, len(selected) - 1)]
-        distance = np.minimum(np.abs(frames[candidates] - frames[before]),
-                              np.abs(frames[candidates] - frames[after]))
+        distance = np.minimum(
+            np.abs(frames[candidates] - frames[before]),
+            np.abs(frames[candidates] - frames[after])
+        )
         farthest = candidates[distance == distance.max()]
         slots = MAX_LOCALIZATION_VIEWS - len(selected)
         if len(farthest) > slots:
@@ -124,12 +121,28 @@ def _limit_localization_views(frames, anchors, indices):
         candidates = np.setdiff1d(candidates, farthest, assume_unique=True)
     return selected.tolist()
 
-
 class MappingSite:
     """Own a fresh site and the ordered transitions between hardware replay passes."""
 
-    def __init__(self, video, directory, camera_file, calibration, imu_calibration, fps,
-                 trajectory_site=""):
+    def __init__(
+        self, video, directory, camera_file, calibration, imu_calibration, fps, trajectory_site=""
+    ):
+        """Create the site directories and copy the calibration used for replay.
+
+        Args:
+            video: Stereo recording used for all passes.
+            directory: New or empty site directory.
+            camera_file: Camera configuration in JSON format.
+            calibration: Stereo calibration file.
+            imu_calibration: IMU calibration, possibly the same file as calibration.
+            fps: Replay rate in frames per second, or zero to infer it from timestamps.
+            trajectory_site: Optional site providing the trajectory and calibration
+                for the same recording.
+
+        Raises:
+            ValueError: If the inputs are invalid or the site contains prior outputs.
+            OSError: If required files cannot be read or the site cannot be created.
+        """
         self.video = Path(video).expanduser().resolve(strict=True)
         self.root = Path(directory).expanduser().resolve()
         self.source = self.root / "source"
@@ -170,7 +183,8 @@ class MappingSite:
         _write(self.camera_file, self.camera)
 
     def save_trajectory(self):
-        """Keep the frame transform for resuming without marking the navigation site ready."""
+        """Publish a checkpoint only if its keyframes can be matched on resume."""
+        self._keyframe_anchors()
         _write(self.root / "trajectory.json", {
             "map_from_visual_map": self.transform.tolist(), "mapping": self.stats,
         })
@@ -185,8 +199,10 @@ class MappingSite:
         self.stats = alignment["mapping"]
         poses = _csv(self.previous / "trajectory.csv")
         _poses(poses)
-        self.fusion = [(int(row["source_frame_index"]), int(row["image_timestamp_ns"]))
-                       for row in _csv(self.previous / "planning/targets.csv")]
+        self.fusion = [
+            (int(row["source_frame_index"]), int(row["image_timestamp_ns"]))
+            for row in _csv(self.previous / "planning/targets.csv")
+        ]
         if (len(self.fusion) != self.stats["fused"]
                 or [int(row["timestamp_ns"]) for row in poses] != [t for _, t in self.fusion]):
             raise ValueError("The frozen trajectory does not match the selected exposures")
@@ -203,9 +219,17 @@ class MappingSite:
         if not summary["complete"] or not summary["indexed"]:
             raise ValueError("Camera failed to decode the original video")
         with (self.index / "timestamps.txt").open(encoding="utf-8") as stream:
-            frames = [(int(row["frame_index"]), int(row["timestamp_ns"]))
-                      for row in csv.DictReader(stream, delimiter=" ")]
-        if len(frames) != summary["camera_frames"] or len(frames) < 2:
+            frames = [
+                (int(row["frame_index"]), int(row["timestamp_ns"]))
+                for row in csv.DictReader(stream, delimiter=" ")
+            ]
+        if (
+            len(frames) != summary["camera_frames"] or len(frames) < 2
+            or any(
+                index != i or stamp <= 0 or (i and stamp <= frames[i - 1][1])
+                for i, (index, stamp) in enumerate(frames)
+            )
+        ):
             raise ValueError("Incomplete video index")
         first, last = summary["first_imu_ns"], summary["last_imu_ns"]
         shift = summary["timeshift_cam_imu_ns"]
@@ -216,10 +240,12 @@ class MappingSite:
             self.fps = round(1e9 / np.median(np.diff([t for _, t in frames])))
         self.camera["camera"]["fps"] = self.fps
         _write(self.camera_file, self.camera)
-        self.stats.update(video_frames=len(frames), imu_samples=summary["imu_samples"],
-                          imu_covered=len(self.targets), camera_fps=self.fps,
-                          uncovered_head=self.targets[0][0],
-                          uncovered_tail=len(frames) - 1 - self.targets[-1][0])
+        self.stats.update(
+            video_frames=len(frames), imu_samples=summary["imu_samples"],
+            imu_covered=len(self.targets), camera_fps=self.fps,
+            uncovered_head=self.targets[0][0],
+            uncovered_tail=len(frames) - 1 - self.targets[-1][0]
+        )
         self.manifest = {
             "format_version": 1, "container": "mp4", "codec": "mjpeg",
             "timestamp_source": self.camera["timestamp"]["source"],
@@ -259,10 +285,14 @@ class MappingSite:
             raise ValueError("VIO did not release all camera buffers cleanly")
         if [identity(row) for row in frames] != self.targets:
             raise ValueError("VIO did not consume the indexed exposure sequence")
-        valid = {identity(row): row for row in frames if row["status"] == "ok"
-                 and row["estimate_timestamp_ns"] == row["image_timestamp_ns"]}
+        valid = {
+            identity(row): row for row in frames
+            if row["status"] == "ok" and row["estimate_timestamp_ns"] == row["image_timestamp_ns"]
+        }
         # A propagation-only prediction lacks a map update. Do not fuse its depth.
         self.fusion = [identity(row) for row in mapped]
+        if any(key not in valid for key in self.fusion):
+            raise ValueError("A mapped pose has no corresponding tracked exposure")
         local = [valid[key] for key in self.fusion]
         if (not local or len(anchors) != summary["pose_count"]
                 or len(valid) != summary["tracked_frames"]):
@@ -283,24 +313,36 @@ class MappingSite:
         self._write_fusion_manifest()
         self.stats.update(
             tracked=len(valid), keyframes=len(anchors), fused=len(local),
-            aliked_views=summary["mapping.aliked_views"],
-            aliked_pairs=summary["mapping.aliked_pairs"],
             verified_loops=summary["mapping.verified_loop_count"],
             optimizations=summary["mapping.optimization_count"],
             path_length_m=float(np.linalg.norm(np.diff(path[:, :3], axis=0), axis=1).sum()),
         )
 
+    def _keyframe_anchors(self):
+        """Match admitted keyframes to frozen exposures, including poses culled by PGO.
+
+        Return the exposure timestamps, admission indices and retained timestamps.
+        Raise ValueError if the history cannot reproduce the localization views.
+        """
+        summary = _read(self.visual / "slam_save_summary.json")
+        retained = [int(row["timestamp_ns"]) for row in _csv(self.visual / "slam_poses.csv")]
+        # A checkpoint without admission history can only be reused when no poses were culled.
+        admitted = summary.get("keyframe_stamps_ns", retained)
+        if (not isinstance(admitted, list) or not admitted
+                or summary.get("mapping.submitted", len(admitted)) != len(admitted)):
+            raise ValueError("Incomplete keyframe admission history in slam_save_summary.json")
+        stamps = np.array([stamp for _, stamp in self.fusion], dtype=np.int64)
+        anchors = np.searchsorted(stamps, admitted)
+        if (len(retained) < 2 or np.any(np.diff(admitted) <= 0)
+                or not np.isin(retained, admitted).all() or np.any(anchors >= len(stamps))
+                or not np.array_equal(stamps[anchors], admitted)):
+            raise ValueError("A localization keyframe is missing from the optimized trajectory")
+        return stamps, anchors, retained
+
     def select_localization_poses(self):
         """Fill gaps at 24-frame intervals while the localization map has capacity."""
-        summary = _read(self.visual / "slam_save_summary.json")
-        keyframes = summary.get("keyframe_stamps_ns")
-        if not keyframes:
-            keyframes = [int(row["timestamp_ns"]) for row in _csv(self.visual / "slam_poses.csv")]
+        stamps, anchors, retained = self._keyframe_anchors()
         frames = np.array([index for index, _ in self.fusion], dtype=np.int64)
-        stamps = np.array([stamp for _, stamp in self.fusion], dtype=np.int64)
-        anchors = np.searchsorted(stamps, keyframes)
-        if np.any(anchors >= len(stamps)) or not np.array_equal(stamps[anchors], keyframes):
-            raise ValueError("A localization keyframe is missing from the optimized trajectory")
         endpoints = np.unique(np.r_[0, anchors, len(stamps) - 1])
         selected = set(endpoints)
         max_gap = 24
@@ -308,7 +350,11 @@ class MappingSite:
             count = (frames[last] - frames[first] + max_gap - 1) // max_gap
             samples = np.linspace(frames[first], frames[last], count + 1, dtype=np.int64)
             selected.update(np.searchsorted(frames, samples))
-        indices = _limit_localization_views(frames, anchors, sorted(selected))
+        # The admission log includes culled poses, so it can outgrow map.bin on a long
+        # recording. Keep all final graph anchors, then spread other views across the route.
+        required = (anchors if len(anchors) <= MAX_LOCALIZATION_VIEWS
+                    else np.searchsorted(stamps, retained))
+        indices = _limit_localization_views(frames, required, sorted(selected))
 
         # Recover the visual frame for the database. The navigation bridge applies gravity once.
         xyz, rotations = _poses(_csv(self.root / "trajectory.csv"))
@@ -342,9 +388,13 @@ class MappingSite:
         """Require the complete LAS2 export queue and a nonempty TSDF surface."""
         self._check_replay(self.planning, len(self.fusion))
         result = _read(self.planning / "las2_summary.json")
-        if (not result["complete"] or not result["complete_sent"] or result["outstanding"]
-                or any(result[key] != len(self.fusion) for key in
-                       ("accepted", "dispatched", "published", "acknowledged"))):
+        if (
+            not result["complete"] or not result["complete_sent"] or result["outstanding"]
+            or any(
+                result[key] != len(self.fusion)
+                for key in ("accepted", "dispatched", "published", "acknowledged")
+            )
+        ):
             raise ValueError("LAS2 did not complete all frozen poses")
         with (self.planning / "map.pcd").open("rb") as stream:
             for line in stream:
@@ -358,9 +408,13 @@ class MappingSite:
         """Return the PCT slice origin in metres for a manual base or the observed start floor."""
         if requested != "auto":
             return float(requested)
+        from pct_global_planner.generate_tomogram import TomographyConfig, read_pcd
+
         config = TomographyConfig()
-        poses = np.loadtxt(self.root / "trajectory.csv", delimiter=",", skiprows=1,
-                           usecols=(1, 2, 3), max_rows=120, ndmin=2)
+        poses = np.loadtxt(
+            self.root / "trajectory.csv", delimiter=",", skiprows=1,
+            usecols=(1, 2, 3), max_rows=120, ndmin=2
+        )
         start = np.median(poses, axis=0)
         points = read_pcd(self.planning / "map.pcd")
         delta = points - start
@@ -382,15 +436,22 @@ class MappingSite:
 
     def finish(self):
         """Publish the site transform only after the planning map is readable."""
+        # A trajectory-only run does not require the native PCT route planner.
+        from pct_global_planner.tomogram import TomogramPlanner
+
         planner = TomogramPlanner(self.planning / "nav_map.npz", frame_id="map", **PLANNER_OPTIONS)
+        if not planner.traversable.any():
+            raise ValueError("The planning map contains no traversable cells")
         parameters = dict(PLANNER_OPTIONS, tomogram_frame="map", goal_use_map_height=True)
         with (self.planning / "pct.yaml").open("x", encoding="utf-8") as stream:
             yaml.safe_dump({"pct_global_planner": {"ros__parameters": parameters}}, stream)
         if not (self.visual / "map.bin").is_file():
             raise ValueError("Missing CosPlace + ALIKED map")
-        self.stats.update(ground_cells=int(planner.valid_ground.sum()),
-                          traversable_cells=int(planner.traversable.sum()),
-                          layers=int(planner.n_layers))
+        self.stats.update(
+            ground_cells=int(planner.valid_ground.sum()),
+            traversable_cells=int(planner.traversable.sum()),
+            layers=int(planner.n_layers)
+        )
         # The existing navigation preview expects map coordinates, whereas the
         # saved SLAM snapshot must stay in its native visual coordinate system.
         display = self.root / "display"

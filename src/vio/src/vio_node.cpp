@@ -364,11 +364,10 @@ public:
                 !slam_record_file.empty() || publish_map_to_odom_tf_) &&
             !slam_enabled_)
             throw std::invalid_argument("SLAM map/recording/TF options require slam_enabled=true");
-#ifdef SPACEMIT_VSLAM_NO_COSPLACE
-        if ((!slam_map_save_directory_.empty() && map_output_ == localization::MapOutput::kSnapshot)
-            || !slam_map_load_directory_.empty())
-            throw std::invalid_argument("Visual maps require a CosPlace-enabled VSLAM SDK");
-#endif
+        if (map_output_ == localization::MapOutput::kTrajectoryOnly &&
+            (!slam_sync_mode || slam_map_save_directory_.empty()))
+            throw std::invalid_argument(
+                "Trajectory export requires slam_sync_mode and a fresh save directory");
         if (!slam_map_save_directory_.empty() && !slam_map_load_directory_.empty())
             throw std::invalid_argument("Save and load use separate SLAM sessions");
         if (slam_enabled_ &&
@@ -518,10 +517,11 @@ public:
         session_configuration.mapping.asynchronous = !slam_sync_mode;
         if (map_output_ == localization::MapOutput::kTrajectoryOnly)
         {
-            const auto manifest = declare_parameter<std::string>("slam_aliked_manifest", "");
-            if (manifest.empty())
-                throw std::invalid_argument("Offline PGO requires an ALIKED manifest");
-            session_configuration.mapping.learned_feature_manifest = manifest;
+            // Finish each keyframe before acknowledging the replayed exposure. The
+            // native writer performs final landmark and graph refinement on stop.
+            session_configuration.asynchronous_keyframes = false;
+            session_configuration.mapping.telemetry_directory =
+                (std::filesystem::path(slam_map_save_directory_) / "pose_graph").string();
         }
         session_configuration.mapping.observation_retention_ms =
             static_cast<std::uint32_t>(retention_ms);
@@ -1398,6 +1398,7 @@ private:
             bool done{}, success{}, canceled{};
             std::string detail;
             std::vector<localization::TimedPose> poses;
+            std::vector<std::int64_t> admitted_stamps;
         };
 
         const auto state = std::make_shared<SaveState>();
@@ -1409,12 +1410,10 @@ private:
             if (map_output_ == localization::MapOutput::kTrajectoryOnly)
             {
                 // Finish loop verification and global PGO before exporting any poses.
-                state->poses = session_->FinalizeTrajectory();
+                state->poses = session_->FinalizeTrajectory(&state->admitted_stamps);
                 if (state->poses.empty())
                     throw std::runtime_error("Final pose graph has no keyframes");
-                if (!std::filesystem::create_directory(slam_map_save_directory_))
-                    throw std::runtime_error("Trajectory destination already exists");
-                state->detail = "optimized keyframe trajectory";
+                state->detail = "native export-refined keyframe trajectory";
                 state->success = true;
             }
             else
@@ -1501,11 +1500,11 @@ private:
                     << ",\"gravity_timestamp_ns\":" << gravity_reference_ns_
                     << ",\"gravity_rig\":[" << std::setprecision(9) << gravity_reference_rig_[0]
                     << ',' << gravity_reference_rig_[1] << ',' << gravity_reference_rig_[2] << ']';
-            if (!keyframe_stamps_.empty())
+            if (!state->admitted_stamps.empty())
             {
                 output << ",\"keyframe_stamps_ns\":[";
-                for (std::size_t i = 0; i < keyframe_stamps_.size(); ++i)
-                    output << (i ? "," : "") << keyframe_stamps_[i];
+                for (std::size_t i = 0; i < state->admitted_stamps.size(); ++i)
+                    output << (i ? "," : "") << state->admitted_stamps[i];
                 output << ']';
             }
             for (const auto& metric : session_->GetMapStats().metrics)
@@ -2004,7 +2003,7 @@ private:
                     gravity_reference_rig_ = *frame_result.gravity;
                 }
                 const double slam_ms = frame_result.map_submit_ms;
-                UpdateMapMetrics(slam_ms, timestamp_ns);
+                UpdateMapMetrics(slam_ms);
                 if (localized_ && external_alignment_)
                     slam_pose =
                         NativePose(map_from_odom_ * LocalizationPose(*estimate.tracking_from_body));
@@ -2634,19 +2633,9 @@ private:
         slam_trajectory_published_ = true;
     }
 
-    void UpdateMapMetrics(double submit_ms, std::int64_t timestamp_ns)
+    void UpdateMapMetrics(double submit_ms)
     {
         const auto diagnostics = session_->GetMapStats();
-        // In synchronous replay only this exposure can have advanced the admission count.
-        // Retain its timestamp even if the bounded graph later culls the keyframe.
-        if (map_output_ == localization::MapOutput::kTrajectoryOnly &&
-            !session_options_.mapping.asynchronous)
-        {
-            for (const auto& metric : diagnostics.metrics)
-                if (metric.name == "mapping.submitted" &&
-                    metric.value > static_cast<double>(keyframe_stamps_.size()))
-                    keyframe_stamps_.push_back(timestamp_ns);
-        }
         for (const auto& event : session_->GetLoopClosures())
             loop_closure_timestamps_.insert(event.timestamp_ns);
         RCLCPP_INFO_THROTTLE(get_logger(), *get_clock(), 2000,
@@ -3021,7 +3010,6 @@ private:
     std::mutex propagation_mutex_;
     ImuPropagator propagator_;
     std::uint64_t tracked_frames_ = 0;
-    std::vector<std::int64_t> keyframe_stamps_;
     std::int64_t gravity_reference_ns_{0};
     std::array<float, 3> gravity_reference_rig_{};
     std::uint64_t lost_frames_ = 0;

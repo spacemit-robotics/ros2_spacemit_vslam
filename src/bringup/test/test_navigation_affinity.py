@@ -126,8 +126,12 @@ def test_vio_frontend_profiles(expand_graph):
         nodes = contract["reconstruction_node_options"](offline_mapping=offline)
         vio = next(node for node in nodes if node["executable"] == "vio_node")
         env = vio["additional_env"]
-        assert env["SPACEMIT_VSLAM_DETECTOR"] == ("gftt" if offline else "fast")
-        assert env["SPACEMIT_VSLAM_MAX_FEATURES"] == ("512" if offline else "384")
+        if offline:
+            assert env["SPACEMIT_VSLAM_DETECTOR"] == "gftt"
+            assert env["SPACEMIT_VSLAM_MAX_FEATURES"] == "512"
+        else:
+            assert "SPACEMIT_VSLAM_DETECTOR" not in env
+            assert "SPACEMIT_VSLAM_MAX_FEATURES" not in env
         assert all(key not in env for key in SDK_DEFAULT_FLAGS)
     for process in expand_graph(profile="saved_map").values():
         assert all(key not in process.final_env for key in SDK_DEFAULT_FLAGS)
@@ -387,13 +391,31 @@ def test_native_vio_model_isolation(expand_graph, monkeypatch, launch, replay_se
 
 @pytest.mark.parametrize("option", ["slam_map_save_directory", "slam_map_load_directory"])
 def test_live_visual_map_uses_localization_models(expand_graph, tmp_path, option):
-    """Map I/O needs the same models as the offline builder and the relocalizer."""
+    """Live map I/O honors the same explicit models as the offline builder."""
     processes = expand_graph("vio_las2_mapping", slam_enabled="true",
                              **{option: str(tmp_path / "visual")})
     environment = processes["vio_node"].final_env
     for key in ("SPACEMIT_COSPLACE_CONFIG", "SPACEMIT_COSPLACE_MODEL",
                 "SPACEMIT_LEARNED_MANIFEST"):
         assert environment[key] == str(Path(__file__).resolve())
+
+@pytest.mark.parametrize("option", ["slam_map_save_directory", "slam_map_load_directory"])
+def test_native_live_snapshot(expand_graph, tmp_path, monkeypatch, option):
+    """Only live SDK snapshot sessions may use the native model search path."""
+    monkeypatch.setenv("SPACEMIT_VSLAM_MODEL_DIR", "/existing/models")
+    graph = expand_graph(
+        "vio_las2_mapping", slam_enabled="true", cosplace_config_file="",
+        cosplace_model_file="", aliked_manifest_file="", **{option: str(tmp_path / "map")})
+    assert graph["vio_node"].final_env["SPACEMIT_VSLAM_MODEL_DIR"] == "/existing/models"
+
+def test_live_snapshot_rejects_invalid_explicit_models(expand_graph, tmp_path):
+    """An invalid explicit model path must not trigger an ORB fallback."""
+    with pytest.raises(ValueError, match="cosplace_config_file"):
+        expand_graph(
+            "vio_las2_mapping", slam_enabled="true",
+            slam_map_save_directory=str(tmp_path / "map"),
+            cosplace_config_file=str(tmp_path / "missing.yaml")
+        )
 
 @pytest.mark.parametrize("domain", [None, "201"])
 def test_planner_inherits_ros_domain(expand_graph, monkeypatch, domain):

@@ -94,14 +94,15 @@ ros2 pkg prefix pct_global_planner
 mkdir -p "$root/config" "$site/planning"
 ```
 
-首次运行前从 SpacemiT 模型库单独下载模型。以下命令下载并校验三个 ONNX 文件。
+首次运行前从 SpacemiT 模型库单独下载模型。以下命令下载并校验四个 ONNX 文件。
 只运行实时稠密建图或局部导航时可加 `--las2-only`。下载地址和文件名见[模型清单](../../README.md#3-准备-las2-深度模型)。
 
 ```bash
 (cd "$sdk/middleware/ros2/slam/spacemit-vslam" && bash tools/download_navigation_models.sh)
 ```
 
-LAS2 位于 `$models/`，CosPlace 和 ALIKED 分别位于 `$models/cosplace/`、`$models/aliked/`。
+ROS 深度模型位于 `$models/`，重定位建库用的 LAS2 位于 `$models/las2_tensor/`。
+CosPlace 和 ALIKED 分别位于 `$models/cosplace/`、`$models/aliked/`。
 使用学习特征时，还需[在板端生成 YAML 配置和 JSON 清单](README.md#配置-cosplace-和-aliked)，
 并检查 ALIKED 的 `DeformConv` 运行库支持。
 
@@ -139,7 +140,8 @@ test -s "$LAS2_MODEL_PATH"
 
 ### 在 K3 上用一段录像生成整套导航地图
 
-完成第 1 节的环境和标定配置后，先按[模型配置说明](README.md#配置-cosplace-和-aliked)准备好模型。
+完成第 1 节的环境和标定配置。整套建图按[模型配置说明](README.md#配置-cosplace-和-aliked)准备模型。
+只导出轨迹可以跳过模型准备。
 输入为带硬件时间戳和内嵌 IMU 的原始双目 MJPEG MP4。
 选一个新场地目录，已有地图不会被覆盖。建图和导航都使用这个目录。
 
@@ -151,9 +153,14 @@ ros2 run bringup run_offline_pgo_mapping.sh "$video" "$site" "${camera_args[@]}"
 
 启动脚本调用 `bringup/offline_pgo_mapping_launch.py`。
 
-1. 按标定时差选出 IMU 覆盖的曝光。VSLAM 完成回环和位姿优化后，输出重力对齐的 `trajectory.csv`。
-2. 在关键帧之间按需补帧，间隔最多 24 帧。原始左图送 CosPlace，校正后的左图送 ALIKED。
-   双目 LK 匹配成功的点直接三角化，剩余点用 LAS2 补视差，通过一致性检查后写入 `visual/map.bin`。
+1. 选取有 IMU 覆盖的曝光，同步回放。仅本次 VIO 将前端改为 GFTT 和 512 点上限。
+   SDK 按地标体素和视锥检索，使用图像块与 PnP 验证回环，执行 PGO、重三角化和位姿优化。
+   查看 `visual/pose_graph/summary.json`，确认 `complete` 为真、`dropped` 和
+   `cosplace_queries` 均为零。ROS 用最终关键帧校正整条轨迹并写入 `trajectory.csv` 和
+   `trajectory.json`。此时可独立验收轨迹。
+2. 从后端实际接收的曝光选建库视图，在容量允许时按 24 帧间隔补帧，优先保留最终图锚点。
+   使用校正后的左图提取 CosPlace 和 ALIKED 特征，用张量版 LAS2 求深度。
+   按 `visual_map` 中的固定位姿生成 `visual/map.bin`，无需再次运行 VIO。
 3. 按同一条轨迹逐帧融合 LAS2 深度。默认保留 4 米半径内有邻域支持的点，
    从 TSDF 零交叉面提取 `planning/map.pcd`。
 4. 用起点附近的点云估计地面高度，第一层切面位于估计地面上方 0.18 米。
@@ -161,8 +168,22 @@ ros2 run bringup run_offline_pgo_mapping.sh "$video" "$site" "${camera_args[@]}"
 
 规划器成功加载 `planning/nav_map.npz` 和 `planning/pct.yaml` 后，流程写入
 `map_from_visual_map.json`，并输出 `Navigation site ready`。
-用 `trajectory_site` 指定同一录像的已完成场地可复用轨迹和标定，跳过 VSLAM，
-在新目录重建视觉地图、点云和 PCT。原场地保持不变。
+
+需要先检查轨迹时，使用同一脚本分两次运行。轨迹检查点先于模型检查保存。
+后续模型加载或融合失败时，也可以将已生成 `trajectory.json` 的目录传给
+`trajectory_site`。续建使用相同录像和检查点中的标定、目序、轨迹，在新目录输出整套地图。
+
+```bash
+track="$root/maps/room_trajectory"
+site="$root/maps/room_rebuilt"
+ros2 run bringup run_offline_pgo_mapping.sh "$video" "$track" "${camera_args[@]}" \
+    stop_after_trajectory:=true
+ros2 run bringup run_offline_pgo_mapping.sh "$video" "$site" trajectory_site:="$track"
+```
+
+`visual/map.bin` 的位姿属于 `visual_map`，点云和 PCT 使用重力对齐后的 `map`。
+导航桥读取 `map_from_visual_map.json` 完成一次变换。加载已有站点时沿用 FAST-9、LK
+和 SDK 默认点数，直接读取重定位库和规划图。
 
 在同一环境中用录像复核重定位时保持底盘断开，不发送目标。等待 `LOCALIZED`，
 核对 `/navigation/map_odom` 和 `/pct/status`。
@@ -210,11 +231,9 @@ head -n 3 "$site/visual/slam_poses.csv"
 `options.place.model` 和 `options.place.top_k`。输入与标定匹配的图像和惯性数据，
 调用 `Session::SaveMap()` 并等待成功回调。建图和查询需使用配套的 CosPlace 和 ALIKED。
 
-实时建图和导航共用一份 LAS2。使用学习特征地图重定位时，查询只提取图像特征，
-按[模型配置说明](README.md#配置-cosplace-和-aliked)准备 LAS2、CosPlace、ALIKED 即可。
-自行开发 C++ 离线建图程序时，若另外调用 `StereoMatcher` 计算深度，
-请按 SDK 的 `components/perception/stereo_matching/README.md` 核对输入接口，
-保留实时节点使用的 ExternalStereo 模型和缓存路径。
+在线 `SaveMap()` 保存当前视觉快照。整套导航站点以第 2 节离线脚本生成的轨迹为准。
+实时建图和导航的深度节点共用 ExternalStereo 模型。建库使用 `las2_tensor/` 中的张量模型，
+重定位查询只提取图像特征。
 
 ## 3. 构建规划点云和 PCT 层析图
 

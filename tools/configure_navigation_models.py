@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 
 ALIKED = "aliked-np_fp16.func.onnx"
-LAS2 = "LAS2_M_288x384.fp16.onnx"
+LAS2 = "las2_tensor/LAS2_M_288x384.fp16.onnx"
 COSPLACE_CONFIG = """model_path: cosplace_resnet50_512.q.onnx
 class: deploy.cosplace.CosPlaceRecognizer
 default_params:
@@ -39,7 +39,9 @@ def helper_script(prefix, runtime):
         "#!/usr/bin/env bash\n"
         "# Keep the ALIKED runtime local to the feature extraction process.\n"
         "set -eu\n"
-        f'export LD_LIBRARY_PATH={shlex.quote(libraries)}:"${{LD_LIBRARY_PATH:-}}"\n'
+        f'export LD_LIBRARY_PATH={shlex.quote(libraries)}'
+        '"${SPACEMIT_VSLAM_LIBRARY_PATH:+:$SPACEMIT_VSLAM_LIBRARY_PATH}"'
+        '"${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"\n'
         f"export LD_PRELOAD={shlex.quote(preload)}\n"
         f'exec {shlex.quote(str(helper))} "$@"\n'
     )
@@ -76,16 +78,19 @@ def configure(prefix, models, runtime=None, replace=False):
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, timeout=90, check=False,
         )
         if result.returncode or result.stdout != b"VLF2":
-            raise ValueError("ALIKED initialization failed. Check DeformConv support and "
-                             "--aliked-lib-dir. Existing configurations have been preserved.")
+            raise ValueError(
+                "ALIKED initialization failed. Check DeformConv support and "
+                "--aliked-lib-dir. Existing configurations have been preserved."
+            )
         for path in outputs:
             (Path(folder) / path.name).replace(path)
 
 def main():
     """Read the active SDK prefix, validate cached weights and write machine-local settings."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--prefix", type=Path, default=os.environ.get("PREFIX"),
-                        help="Robot SDK staging prefix (default: PREFIX from build/envsetup.sh)")
+    parser.add_argument("--prefix", type=Path,
+                        default=os.environ.get("SPACEMIT_ROBOT_SDK_PREFIX") or os.getenv("PREFIX"),
+                        help="Install prefix (default: SPACEMIT_ROBOT_SDK_PREFIX or PREFIX)")
     parser.add_argument("--aliked-lib-dir", type=Path,
                         help="Directory containing the compatible K3 ONNX Runtime, EP and TCM")
     parser.add_argument("--replace", action="store_true", help="Update existing configurations")

@@ -8,7 +8,7 @@
 | 实时查看轨迹、深度和建图 | 双目相机、标定、LAS2 | 按下文第 1 至 4 节启动 |
 | 在当前视野内局部避障 | 另需机身安装外参、底盘 | [局部导航](src/navigation_bridge/navigation_workflow.md#6-只运行局部导航) |
 | 使用已有场地全局导航 | 视觉地图、PCT 层析图及配套参数、机身安装外参 | [Go2 实机启动](src/navigation_bridge/navigation_workflow.md#已有配套地图时快速启动-go2) |
-| 建立新场地地图 | 标定、场地采集数据、配准后的地面与障碍物点云 | [建图与地图生成](src/navigation_bridge/navigation_workflow.md#2-采集并保存视觉地图) |
+| 建立新场地地图 | 标定、带 IMU 的双目 MP4 和建图模型 | [从录像生成导航地图](src/navigation_bridge/navigation_workflow.md#在-k3-上用一段录像生成整套导航地图) |
 | 在电脑查看导航地图和视频 | 板端 EGL/GLES 驱动，WebRTC 另需网关 | [RTSP 和 WebRTC](src/rtsp_preview/README.md#叠加导航地图和双目深度) |
 
 学习特征地图依赖支持 `DeformConv` 的 ALIKED 推理运行库。
@@ -84,7 +84,9 @@ mm --with-deps -j2
 
 构建会从源码生成定位和建图动态库，编译相机、深度后端、导航规划器及 ROS 2 节点，
 并将各组件安装到 SDK 的 `output/staging`。升级时请一起更新应用和两个算法仓库。
-遇到 `SDK header mismatch` 时，确认上表各目录来自同一版 SDK，再重新构建。
+`vio` 需要 [VSLAM SDK 的轨迹导出接口](https://github.com/spacemit-robotics/spacemit_vslam/pull/3)。
+如果 CMake 找不到 `trajectory_export` 组件或报告 `SDK header mismatch`，
+请按第 1 节同步应用和 SDK 源码，再执行 `mm --with-deps -j2`，一起更新头文件和动态库。
 
 每次打开新终端，请先加载运行环境。以下各节使用的 `app` 是应用源码目录。
 
@@ -119,21 +121,22 @@ ros2 launch bringup navigation_launch.py --show-args
 # 仅实时稠密建图或局部导航时，只下载 LAS2
 bash tools/download_navigation_models.sh --las2-only
 
-# CosPlace + ALIKED 地图重定位和导航，下载全部三个模型
+# CosPlace + ALIKED 地图重定位和导航，下载完整的四份权重
 bash tools/download_navigation_models.sh
 ```
 
 脚本下载并校验 ONNX 文件。手动下载时按下表保存，路径相对于 `~/.cache/models/vision/`。
-LAS2 直接放在该目录下，CosPlace 和 ALIKED 分别放在各自的子目录。
+ROS 深度和重定位建库各用一份 LAS2。两个文件同名，输入类型和归一化方式不同。
 
 | 模型库下载 | 保存路径 | 用途 |
 | --- | --- | --- |
-| [LAS2](https://archive.spacemit.com/spacemit-ai/model_zoo/vision/stereo_depth/LAS2_M_288x384.fp16.onnx) | `LAS2_M_288x384.fp16.onnx` | 双目深度 |
+| [LAS2](https://archive.spacemit.com/spacemit-ai/model_zoo/vision/stereo_depth/LAS2_M_288x384.fp16.onnx) | `LAS2_M_288x384.fp16.onnx` | ROS 双目深度，ExternalStereo 输入 |
+| [LAS2 张量版](https://raw.githubusercontent.com/spacemit-robotics/perception/5cfa1ace513a922cdec83bb426194b32926542f7/stereo_matching/model/LAS2_M_288x384.fp16.onnx) | `las2_tensor/LAS2_M_288x384.fp16.onnx` | 重定位建库时计算地标深度 |
 | [CosPlace](https://archive.spacemit.com/spacemit-ai/model_zoo/vision/cosplace/cosplace_resnet50_512.q.onnx) | `cosplace/cosplace_resnet50_512.q.onnx` | 场景检索 |
 | [ALIKED](https://archive.spacemit.com/spacemit-ai/model_zoo/vision/aliked/aliked-np_fp16.func.onnx) | `aliked/aliked-np_fp16.func.onnx` | 500 点局部特征 |
 
 使用学习特征地图时，还需在板端[生成 CosPlace 配置和 ALIKED 清单](src/navigation_bridge/README.md#配置-cosplace-和-aliked)。
-重定位使用 CosPlace 检索和 ALIKED 匹配。建库时优先使用双目 LK，未匹配的点由 LAS2 补充视差。
+重定位使用 CosPlace 检索和 ALIKED 匹配。离线轨迹使用原生几何回环，无需推理模型。
 模型放在其他位置时，启动桌面应用前将 `LAS2_MODEL_PATH` 设为模型文件的绝对路径。
 
 ## 4. 启动并检查画面
@@ -168,20 +171,17 @@ ros2 run bringup run_mapping_desktop.sh \
 
 ### 定位默认配置
 
-实时 VIO 使用 FAST 网格检测，每帧最多保留 384 个特征点。
+实时 VIO 和加载已有站点的导航沿用 SDK 的 FAST-9 网格检测、LK 跟踪和 192 点上限。
+仅[离线建图](src/navigation_bridge/navigation_workflow.md#在-k3-上用一段录像生成整套导航地图)
+在轨迹进程使用 GFTT 和 512 点上限。两种场景共用跟踪、关键帧和求解器实现。
+不要在登录脚本或整个 ROS 环境中导出这两个前端参数。
+
 默认启用快速旋转保帧和独立双目接收回调组。图像队列深度为 1，双目同步队列深度为 2。
-IMU 尾部允许滞后 30 ms，惯性初始化和关键帧优化异步执行。
-两目均为等距鱼眼且未使用线特征时，按跟踪点去畸变。
-AP3P 和地标分批更新在满足算法条件时启用。
+IMU 尾差按采样率计算。默认同步初始化，实时关键帧可异步优化，离线逐帧回放等待关键帧处理完成。
+两目均为等距鱼眼且未使用线特征时，按跟踪点去畸变。AP3P 和地标分批更新默认关闭。
 
 默认关闭静止初始化、外部 IMU 位姿外推和视觉地图保存。
 使用 Go2 时，可在[导航入口](src/navigation_bridge/README.md#接入规划器)开启专用绑核。
-如需对照 GFTT，单次启动可使用以下命令。
-
-```bash
-SPACEMIT_VSLAM_DETECTOR=gftt SPACEMIT_VSLAM_MAX_FEATURES=192 \
-    ros2 run bringup run_mapping_desktop.sh
-```
 
 ### 常用启动选项
 
@@ -239,7 +239,11 @@ ros2 run bringup run_vio_replay.sh "$HOME/recording" "$HOME/replay"
 
 ## 保存视觉定位地图
 
-先按[重定位配置](src/navigation_bridge/README.md#配置-cosplace-和-aliked)准备模型。
+需要用独立重定位节点查询时，先按[重定位配置](src/navigation_bridge/README.md#配置-cosplace-和-aliked)
+准备模型，保存后确认存在 `map.bin`。实时 SLAM 未指定模型且缓存不全时，保留 SDK 自己的
+模型搜索路径。未配置学习模型的 SDK 可以保存和加载原生 ORB 快照 `map.yaml`。
+完整导航站点仍使用[统一离线建图入口](src/navigation_bridge/navigation_workflow.md#在-k3-上用一段录像生成整套导航地图)。
+
 以下命令启用全局 SLAM。保存路径的父目录必须存在，目标目录必须尚未创建。
 完成一段有效跟踪后按 `Ctrl+C`，等待保存结束。检查目录中的 `slam_save_summary.json`
 和 `slam_poses.csv`。视觉地图用于重定位，桌面显示的 TSDF/ESDF 属于独立的深度建图流程。
